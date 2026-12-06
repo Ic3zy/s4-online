@@ -32,6 +32,9 @@ _synced_ids = set()
 _authorized_remove_ids = set()
 _pending = {}
 _applying = 0
+# Build/Buy sirasinda client lokal obje yaratir/siler; bu sayaç >0 iken
+# _client_add/_client_remove bloklamaz (buildbuy modulu kullanir).
+_local_mutation_allowed = 0
 _snapshot_ready = False
 _bind_callback_registered = False
 
@@ -425,8 +428,19 @@ def _client_send_auth(*args, **kwargs):
     return result
 
 
+def begin_local_mutation():
+    global _local_mutation_allowed
+    _local_mutation_allowed += 1
+
+
+def end_local_mutation():
+    global _local_mutation_allowed
+    if _local_mutation_allowed > 0:
+        _local_mutation_allowed -= 1
+
+
 def _client_add(obj, *args, **kwargs):
-    if _snapshot_ready and not _applying:
+    if _snapshot_ready and not _applying and not _local_mutation_allowed:
         log.warning(f"[OBJECT-SYNC] blocked client add id={getattr(obj, 'id', None)}")
         return None
     return _original_add(obj, *args, **kwargs)
@@ -439,7 +453,7 @@ def _client_remove(obj, *args, **kwargs):
         result = _original_remove(obj, *args, **kwargs)
         _synced_ids.discard(object_id)
         return result
-    if _snapshot_ready:
+    if _snapshot_ready and not _local_mutation_allowed:
         log.warning(f"[OBJECT-SYNC] blocked client remove id={object_id}")
         return None
     return _original_remove(obj, *args, **kwargs)
@@ -538,13 +552,14 @@ def _bind_on_game_load():
 
 def inject_object_sync(network, is_client):
     global _enabled, _is_client, _network, _original_send_auth, _original_send_auth_attr, _snapshot_ready
-    global _original_accept_thread, _original_accept_attr, _bind_callback_registered
+    global _original_accept_thread, _original_accept_attr, _bind_callback_registered, _local_mutation_allowed
     if _enabled:
         uninject_object_sync()
     _enabled = True
     _is_client = bool(is_client)
     _network = network
     _snapshot_ready = False
+    _local_mutation_allowed = 0
     _synced_ids.clear()
     _authorized_remove_ids.clear()
     _pending.clear()
@@ -574,7 +589,7 @@ def inject_object_sync(network, is_client):
 
 def uninject_object_sync():
     global _enabled, _network, _original_send_auth, _original_accept_thread
-    global _original_accept_attr, _original_send_auth_attr, _bind_callback_registered, _snapshot_ready
+    global _original_accept_attr, _original_send_auth_attr, _bind_callback_registered, _snapshot_ready, _local_mutation_allowed
     if not _enabled:
         return
     network = _network
@@ -604,6 +619,7 @@ def uninject_object_sync():
     _original_accept_thread = None
     _original_accept_attr = None
     _snapshot_ready = False
+    _local_mutation_allowed = 0
     _synced_ids.clear()
     _authorized_remove_ids.clear()
     _pending.clear()
