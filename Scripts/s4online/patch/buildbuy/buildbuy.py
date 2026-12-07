@@ -304,6 +304,10 @@ def _install_hooks():
         @functools.wraps(original_location)
         def hook_c_api_set_object_location_ex(*args, **kwargs):
             if not _applying and _enabled:
+                log.info("[BUILDBUY] c_api_set_object_location_ex obj={} parent={} in_buildbuy={}".format(
+                    _int_id(_param(args, kwargs, 1, "obj_id", 0)),
+                    _int_id(_param(args, kwargs, 4, "parent_id", 0)),
+                    BuyState.is_in_buy_build))
                 try:
                     parent_type_info = _param(args, kwargs, 5, "parent_type_info", (0, 0)) or (0, 0)
                     _send({
@@ -321,6 +325,33 @@ def _install_hooks():
             return original_location(*args, **kwargs)
 
         _hook(build_buy, "c_api_set_object_location_ex", hook_c_api_set_object_location_ex)
+
+    # --- ALL: build_buy.c_api_set_object_location (non-ex, ayni yol) --
+    if build_buy is not None and hasattr(build_buy, "c_api_set_object_location"):
+        original_location_plain = build_buy.c_api_set_object_location
+
+        @functools.wraps(original_location_plain)
+        def hook_c_api_set_object_location(*args, **kwargs):
+            if not _applying and _enabled:
+                log.info("[BUILDBUY] c_api_set_object_location obj={} in_buildbuy={}".format(
+                    _int_id(_param(args, kwargs, 1, "obj_id", 0)),
+                    BuyState.is_in_buy_build))
+                try:
+                    _send({
+                        "action": "location_ex",
+                        "zone_id": int(_param(args, kwargs, 0, "zone_id", 0) or 0),
+                        "obj_id": _int_id(_param(args, kwargs, 1, "obj_id", 0)),
+                        "surface": _surface_data(_param(args, kwargs, 2, "routing_surface")),
+                        "transform": _transform_data(_param(args, kwargs, 3, "transform")),
+                        "parent_id": 0,
+                        "parent_type_info": [0, 0],
+                        "slot_hash": 0,
+                    })
+                except Exception as exc:
+                    log.error("[BUILDBUY] location serialize failed: {}".format(exc))
+            return original_location_plain(*args, **kwargs)
+
+        _hook(build_buy, "c_api_set_object_location", hook_c_api_set_object_location)
 
     # --- CLIENT: server_commands.live_drag_commands.c_api_live_drag_end
     # Envanterden dunyaya surukleme live_drag.end komutundan GECMEZ; native
@@ -349,8 +380,12 @@ def _install_hooks():
                     joint = _param(args, kwargs, 5, "joint_name_or_hash", None)
                     if joint is not None and not isinstance(joint, (str, int, float, bool)):
                         joint = None
+                    hook_obj_id = _int_id(_param(args, kwargs, 1, "obj_id", 0))
+                    log.info("[BUILDBUY] c_api_live_drag_end obj={} in_buildbuy={}".format(
+                        hook_obj_id, BuyState.is_in_buy_build))
                     _send({
                         "action": "live_drag_end_capi",
+                        "in_buildbuy": bool(BuyState.is_in_buy_build),
                         "zone_id": int(_param(args, kwargs, 0, "zone_id", 0) or 0),
                         "obj_id": _int_id(_param(args, kwargs, 1, "obj_id", 0)),
                         "surface": _surface_data(_param(args, kwargs, 2, "routing_surface")),
@@ -366,6 +401,8 @@ def _install_hooks():
                         return original_capi_live_drag_end(*args, **kwargs)
                     finally:
                         _disallow_local()
+                # Referans gibi: lokal orijinal CALISTIRILMAZ. Placement ve
+                # drag bitisi host'un LiveDragEnd op'uyla olur.
                 return None
 
             _hook(live_drag_module, "c_api_live_drag_end", hook_c_api_live_drag_end)
@@ -1016,9 +1053,26 @@ def _apply_live_drag_end_capi(data, account_name=None):
         end_system = getattr(LiveDragLocation, "BUILD_BUY", 3) if LiveDragLocation else 3
         transform = _make_transform(data["transform"])
 
+        # Referans server handler'i: BB ile tasinan objeyi isaretle.
+        try:
+            first_client = services.client_manager().get_first_client()
+            moved_set = getattr(first_client, "objects_moved_via_live_drag", None)
+            if moved_set is not None:
+                if end_system == getattr(LiveDragLocation, "BUILD_BUY", 3):
+                    moved_set.add(obj)
+                else:
+                    moved_set.discard(obj)
+        except Exception:
+            pass
+
         # Referansin LiveDragEnd server handler'i gibi elle uygula:
         # end_live_drag tek basina envanterdeki objeyi dunyaya cikarmiyor.
         with UserPickContext.activate(game_client.id, "live_drag.end"):
+            # EA end_live_drag once drag durumunu temizler, sonra yerlestirir.
+            try:
+                game_client.cancel_live_drag_on_objects()
+            except Exception:
+                log.exception("[BUILDBUY] cancel_live_drag_on_objects patladi")
             if parent_id:
                 parent_obj = _find_object(parent_id, zone_id)
                 if parent_obj is None:
@@ -1100,9 +1154,45 @@ def _apply_live_drag_end_capi(data, account_name=None):
             log.debug("[BUILDBUY] host LiveDragEnd op eklendi obj={}".format(object_id))
         except Exception:
             log.exception("[BUILDBUY] host LiveDragEnd op eklenemedi")
+        _send_live_drag_done(object_id, account_name)
     finally:
         _disallow_local()
         _applying -= 1
+    return True
+
+
+def _send_live_drag_done(object_id, account_name=None):
+    data = {"action": "live_drag_end_done", "object_id": int(object_id)}
+    try:
+        if not _is_client and account_name and _network is not None:
+            target = None
+            getter = getattr(_network, "get_n_client_by_name", None)
+            if getter is not None:
+                target = getter(account_name)
+            if target is None:
+                for client in tuple(_network.clients.values()):
+                    if client.account_name == account_name:
+                        target = client
+                        break
+            if target is not None:
+                target.send_message({"pattern": {"type": _EVENT}, "data": [data]})
+                return
+    except Exception:
+        log.exception("[BUILDBUY] live_drag_end_done gonderim hatasi")
+    _send(data)
+
+
+def _apply_live_drag_end_done(data):
+    # Referansin LiveDragEndResponse client handler'i: once lokal drag
+    # durumunu temizle (host op'u bitisi native'e tasir).
+    try:
+        client = services.client_manager().get_first_client()
+        if client is not None:
+            client.cancel_live_drag_on_objects()
+    except Exception:
+        log.exception("[BUILDBUY] cancel_live_drag_on_objects patladi")
+    log.info("[BUILDBUY] live_drag_end_done alindi obj={}".format(
+        _int_id(data.get("object_id"))))
     return True
 
 
@@ -1139,7 +1229,7 @@ _APPLIERS = {
     "floor_feature": _apply_floor_feature,
 }
 
-_CLIENT_RECEIVABLE = frozenset(("create", "create_helper", "destroy", "location_ex", "floor_feature", "live_drag_end_capi"))
+_CLIENT_RECEIVABLE = frozenset(("create", "create_helper", "destroy", "location_ex", "floor_feature", "live_drag_end_capi", "live_drag_end_done"))
 
 
 def _apply_message(data, account_name=None):
@@ -1164,6 +1254,8 @@ def _apply_message(data, account_name=None):
         return True
     if action == "live_drag_end_capi":
         return _apply_live_drag_end_capi(data, account_name)
+    if action == "live_drag_end_done":
+        return _apply_live_drag_end_done(data)
     if action == "buildbuy_exit":
         if build_buy is not None and hasattr(build_buy, "_build_buy_exit_callbacks"):
             try:

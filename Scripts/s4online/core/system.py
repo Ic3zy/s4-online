@@ -443,10 +443,88 @@ class DistributorNew:
             omega_ref = get_omega_ref()
             if omega_ref is not None:
                 omega_ref.omega_emitter()
-            # self.journal.clear()
+            self._flush_local_journal()
         else:
             self.process_events()
             self._send_view_updates()
+
+    def _flush_local_journal(self):
+        # Client'ta lokal uretilen op'lar journal'da birikiyor ama hic
+        # flush edilmiyordu; BB'de SET_LOCATION gibi op'lar native'e
+        # ulasmayinca drag bitmiyordu. Referanstaki gibi BB sirasinda
+        # sadece BUY_ALLOWED + LOCAL_ONLY op'lari yerelde uygula.
+        journal = self.journal
+        if not journal.entries:
+            return
+        ops = journal.get_custom_ops()
+        journal.clear()
+
+        try:
+            from s4online.patch.buildbuy import BuyState
+            in_buy = bool(BuyState.is_in_buy_build)
+        except Exception:
+            in_buy = False
+        if not in_buy:
+            return
+
+        try:
+            allowed = {
+                protocolbuffers.DistributorOps_pb2.Operation.SET_UI_OBJECT_METADATA,
+                protocolbuffers.DistributorOps_pb2.Operation.SET_LOCATION,
+                protocolbuffers.DistributorOps_pb2.Operation.SET_SCALE,
+                protocolbuffers.DistributorOps_pb2.Operation.OBJECT_RESET,
+                protocolbuffers.DistributorOps_pb2.Operation.UPDATE_FOOTPRINT_STATUS,
+                protocolbuffers.DistributorOps_pb2.Operation.SET_GEOMETRY_STATE,
+                protocolbuffers.DistributorOps_pb2.Operation.SET_MATERIAL_STATE,
+                protocolbuffers.DistributorOps_pb2.Operation.SET_PARENT_TYPE,
+                protocolbuffers.DistributorOps_pb2.Operation.LIVE_DRAG_START,
+                protocolbuffers.DistributorOps_pb2.Operation.LIVE_DRAG_END,
+                protocolbuffers.DistributorOps_pb2.Operation.LIVE_DRAG_CANCEL,
+                194, 404,
+            }
+        except Exception:
+            allowed = set()
+            log.exception("buy allowed ops enumlari alinamadi")
+
+        view_update = protocols.ViewUpdate()
+        last_key = (None, None)
+        entry = None
+        kept = 0
+        for op_obj in ops:
+            obj_id, operation, _payload_type, manager_id, _name = op_obj.op
+            if allowed and operation.type not in allowed:
+                continue
+            if (obj_id, manager_id) != last_key:
+                entry = view_update.entries.add()
+                entry.primary_channel.id.manager_id = manager_id
+                entry.primary_channel.id.object_id = obj_id
+                last_key = (obj_id, manager_id)
+            entry.operation_list.operations.append(operation)
+            kept += 1
+        if not kept:
+            return
+
+        omega_ref = get_omega_ref()
+        local_client = self.client
+        client_id = local_client.id if local_client is not None else 3
+        serialized = view_update.SerializeToString().decode("latin1")
+        try:
+            if omega_ref is not None and hasattr(omega_ref, "add_msg"):
+                omega_ref.add_msg({
+                    "data": [{
+                        "client_id": client_id,
+                        "msg_id": MSG_OBJECTS_VIEW_UPDATE,
+                        "msg": serialized,
+                    }],
+                    "pattern": {},
+                })
+            else:
+                import _omega
+                _omega.send(client_id, MSG_OBJECTS_VIEW_UPDATE,
+                            view_update.SerializeToString())
+            log.debug("local journal flush (BB) ops={} client_id={}".format(kept, client_id))
+        except Exception:
+            log.exception("local journal flush patladi")
 
     def process_events(self):
         try:

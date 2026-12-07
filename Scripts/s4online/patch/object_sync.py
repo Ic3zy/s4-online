@@ -153,7 +153,9 @@ def _host_location(obj):
 
 
 def _client_location(obj):
-    if not _enabled or not _is_client or _applying:
+    # BB oturumunda buildbuy location_ex ayni hareketi zaten tasir;
+    # ikisi birden host'ta cift apply + cift rebroadcast yapiyor.
+    if not _enabled or not _is_client or _applying or _local_mutation_allowed:
         return
     if getattr(obj, "is_sim", False) or getattr(obj, "is_prop", False):
         return
