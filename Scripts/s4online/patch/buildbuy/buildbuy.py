@@ -21,7 +21,7 @@ import objects.system
 import routing
 import services
 import sims4.math
-from s4online.base import Ctx
+from s4online.base import Ctx, UserPickContext
 from s4online.patch import object_sync as _object_sync
 from s4online.patch.object_sync import (
     _make_surface,
@@ -49,6 +49,11 @@ try:
 except Exception:
     ItemLocation = None
 
+try:
+    from server.live_drag_tuning import LiveDragLocation
+except Exception:
+    LiveDragLocation = None
+
 log = Logger(__name__)
 try:
     dispatcher = load_pyd("dispatcher", "dispatcher.pyd")
@@ -63,6 +68,7 @@ _network = None
 _applying = 0
 _session_allowance = False
 _pending = {}
+_last_live_drag_end = {}
 _hooks = []  # (hedef_obje, isim, ham_orijinal)
 _exit_callback_registered = False
 
@@ -315,6 +321,54 @@ def _install_hooks():
             return original_location(*args, **kwargs)
 
         _hook(build_buy, "c_api_set_object_location_ex", hook_c_api_set_object_location_ex)
+
+    # --- CLIENT: server_commands.live_drag_commands.c_api_live_drag_end
+    # Envanterden dunyaya surukleme live_drag.end komutundan GECMEZ; native
+    # taraf bu c_api ile bitirir (objects.system'da DEGIL). Referans gibi:
+    # client orijinali CALISTIRMAZ, sadece host'a location'li end gonderir;
+    # lokal bitis host'un LiveDragEnd op'uyla olur. Lokal orijinal calisirsa
+    # obje client'ta bulunamaz/takilir ve drag bitmez.
+    if _is_client:
+        live_drag_module = None
+        try:
+            from server_commands import live_drag_commands as _ldc
+            if hasattr(_ldc, "c_api_live_drag_end"):
+                live_drag_module = _ldc
+        except Exception as exc:
+            log.warning("[BUILDBUY] live_drag_commands import edilemedi: {}".format(exc))
+        if live_drag_module is None and hasattr(system, "c_api_live_drag_end"):
+            live_drag_module = system
+        if live_drag_module is not None:
+            original_capi_live_drag_end = live_drag_module.c_api_live_drag_end
+
+            @functools.wraps(original_capi_live_drag_end)
+            def hook_c_api_live_drag_end(*args, **kwargs):
+                if _applying or not _enabled or _network is None:
+                    return original_capi_live_drag_end(*args, **kwargs)
+                try:
+                    joint = _param(args, kwargs, 5, "joint_name_or_hash", None)
+                    if joint is not None and not isinstance(joint, (str, int, float, bool)):
+                        joint = None
+                    _send({
+                        "action": "live_drag_end_capi",
+                        "zone_id": int(_param(args, kwargs, 0, "zone_id", 0) or 0),
+                        "obj_id": _int_id(_param(args, kwargs, 1, "obj_id", 0)),
+                        "surface": _surface_data(_param(args, kwargs, 2, "routing_surface")),
+                        "transform": _transform_data(_param(args, kwargs, 3, "transform")),
+                        "parent_id": _int_id(_param(args, kwargs, 4, "parent_id", 0)),
+                        "joint_name_or_hash": joint,
+                        "slot_hash": int(_param(args, kwargs, 6, "slot_hash", 0) or 0),
+                    })
+                except Exception:
+                    log.exception("[BUILDBUY] c_api_live_drag_end serialize/gonderim patladi")
+                    _allow_local()
+                    try:
+                        return original_capi_live_drag_end(*args, **kwargs)
+                    finally:
+                        _disallow_local()
+                return None
+
+            _hook(live_drag_module, "c_api_live_drag_end", hook_c_api_live_drag_end)
 
     if not _is_client:
         _install_server_hooks(system)
@@ -908,6 +962,150 @@ def _apply_set_parent(data):
     return True
 
 
+def _apply_live_drag_end_capi(data, account_name=None):
+    object_id = _int_id(data.get("obj_id"))
+    zone_id = _int_id(data.get("zone_id"))
+    obj = _find_object(object_id, zone_id)
+    if obj is None:
+        log.warning("[BUILDBUY] live_drag end obje bulunamadi id={} (envanterde mi?)".format(object_id))
+        _pending[object_id] = data
+        return False
+    if not _is_client and time.time() - _last_live_drag_end.get(object_id, 0.0) < 2.0:
+        return True
+
+    global _applying
+    _applying += 1
+    _allow_local()
+    try:
+        surface = _surface_data_to_surface(data.get("surface"))
+        parent_id = _int_id(data.get("parent_id"))
+        joint = data.get("joint_name_or_hash")
+        if joint is not None and not isinstance(joint, (str, int, float, bool)):
+            joint = None
+        slot_hash = _int_id(data.get("slot_hash"))
+
+        if _is_client:
+            # Host kaynakli drag: lokal orijinal c_api uygular (guard'li,
+            # wrapper _applying altinda orijinale paslar).
+            from server_commands import live_drag_commands as _ldc
+            _ldc.c_api_live_drag_end(
+                zone_id, object_id, surface, _make_transform(data["transform"]),
+                parent_id, joint, slot_hash)
+            return True
+
+        # Host: drag'i baslatan client'in game client'i ile bitir.
+        # (Orijinal c_api get_first_client kullanir; uzak client icin yanlis.)
+        from distributor.system import Distributor
+
+        game_client = None
+        distributor = Distributor.instance()
+        if distributor is not None and account_name:
+            try:
+                game_client = distributor.get_client_by_account_name(account_name)
+            except Exception:
+                game_client = None
+        if game_client is None:
+            try:
+                game_client = services.client_manager().get_first_client()
+            except Exception:
+                game_client = None
+        if game_client is None:
+            log.error("[BUILDBUY] live_drag end client bulunamadi id={}".format(object_id))
+            return True
+
+        end_system = getattr(LiveDragLocation, "BUILD_BUY", 3) if LiveDragLocation else 3
+        transform = _make_transform(data["transform"])
+
+        # Referansin LiveDragEnd server handler'i gibi elle uygula:
+        # end_live_drag tek basina envanterdeki objeyi dunyaya cikarmiyor.
+        with UserPickContext.activate(game_client.id, "live_drag.end"):
+            if parent_id:
+                parent_obj = _find_object(parent_id, zone_id)
+                if parent_obj is None:
+                    try:
+                        game_client.cancel_live_drag(obj, end_system)
+                    except Exception:
+                        pass
+                    _pending[object_id] = data
+                    return False
+                parent_inv_item = getattr(parent_obj, "inventoryitem_component", None)
+                target_component = getattr(parent_inv_item, "live_drag_target_component", None) \
+                    if parent_inv_item is not None else None
+                if target_component is not None:
+                    target_component.drop_live_drag_object(obj, False)
+                elif obj.parent_object() is parent_obj:
+                    obj.set_location(sims4.math.Location(
+                        transform, surface, parent_obj, joint, slot_hash))
+                else:
+                    obj.set_parent(
+                        parent_obj, transform=transform,
+                        joint_name_or_hash=joint, slot_hash=slot_hash,
+                        routing_surface=surface)
+            else:
+                location = sims4.math.Location(transform, surface)
+                inv_item = getattr(obj, "inventoryitem_component", None)
+                inventory_only = bool(getattr(inv_item, "inventory_only", False)) \
+                    if inv_item is not None else False
+                if inventory_only:
+                    game_client.remove_drag_object_and_get_next_item(obj)
+                    obj.set_location(location)
+                else:
+                    obj.set_location(location)
+                    game_client.remove_drag_object_and_get_next_item(obj)
+
+            # Hala envanterdeyse storage'dan zorla cikar (referansin
+            # try_remove_object_by_id yolu).
+            try:
+                still_in_inventory = obj.is_in_inventory()
+            except Exception:
+                still_in_inventory = False
+            if still_in_inventory:
+                log.warning("[BUILDBUY] obje hala envanterde, storage'dan cikariliyor id={}".format(
+                    object_id))
+                try:
+                    inv_item = getattr(obj, "inventoryitem_component", None)
+                    inventory = inv_item.get_inventory() if inv_item is not None else None
+                    if inventory is not None:
+                        inventory.try_remove_object_by_id(object_id, obj.stack_count())
+                except Exception:
+                    log.exception("[BUILDBUY] inventory zorla cikarma patladi")
+            try:
+                component = getattr(obj, "live_drag_component", None)
+                if component is not None and getattr(component, "live_drag_state", None) is not None \
+                        and str(component.live_drag_state).endswith("LIVE_DRAGGING"):
+                    component.cancel_live_dragging(should_reset=False)
+            except Exception:
+                pass
+
+        try:
+            still_in_inventory = obj.is_in_inventory()
+        except Exception:
+            still_in_inventory = None
+        log.debug("[BUILDBUY] live_drag end uygulandi id={} account={} "
+                 "still_in_inventory={} item_location={}".format(
+                     object_id, account_name, still_in_inventory,
+                     getattr(obj, "item_location", None)))
+        _last_live_drag_end[object_id] = time.time()
+        # Asil bitis: EA'in end_live_drag'de yaptigi gibi LiveDragEnd op'unu
+        # host distributor'dan gonder (client'a omega ile ulasir, native biter).
+        # Client'a lokal op eklemek bizde native'e ulasmiyor.
+        try:
+            from distributor.ops import LiveDragEnd
+            from distributor.system import Distributor as _Distributor
+
+            gameplay_ui = LiveDragLocation.GAMEPLAY_UI if LiveDragLocation is not None else 2
+            end_op = LiveDragEnd(object_id, gameplay_ui, end_system, None)
+            with UserPickContext.activate(game_client.id, "live_drag.end"):
+                _Distributor.instance().add_op_with_no_owner(end_op)
+            log.debug("[BUILDBUY] host LiveDragEnd op eklendi obj={}".format(object_id))
+        except Exception:
+            log.exception("[BUILDBUY] host LiveDragEnd op eklenemedi")
+    finally:
+        _disallow_local()
+        _applying -= 1
+    return True
+
+
 def _apply_floor_feature(data):
     if build_buy is None:
         return True
@@ -941,7 +1139,7 @@ _APPLIERS = {
     "floor_feature": _apply_floor_feature,
 }
 
-_CLIENT_RECEIVABLE = frozenset(("create", "create_helper", "destroy", "location_ex", "floor_feature"))
+_CLIENT_RECEIVABLE = frozenset(("create", "create_helper", "destroy", "location_ex", "floor_feature", "live_drag_end_capi"))
 
 
 def _apply_message(data, account_name=None):
@@ -964,6 +1162,8 @@ def _apply_message(data, account_name=None):
         if obj is not None:
             obj.scale = float(data.get("scale", 1.0) or 1.0)
         return True
+    if action == "live_drag_end_capi":
+        return _apply_live_drag_end_capi(data, account_name)
     if action == "buildbuy_exit":
         if build_buy is not None and hasattr(build_buy, "_build_buy_exit_callbacks"):
             try:
@@ -1042,6 +1242,8 @@ def inject_buildbuy(network, is_client):
 
     network.ev.on({"type": _EVENT}, _receive)
     _install_hooks()
+    if _is_client and not any(name == "c_api_live_drag_end" for _t, name, _r in _hooks):
+        log.warning("[BUILDBUY] c_api_live_drag_end hook kurulamadi!")
 
     if _is_client and build_buy is not None and hasattr(build_buy, "register_build_buy_exit_callback"):
         try:
