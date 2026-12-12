@@ -37,6 +37,30 @@ _applying = 0
 _local_mutation_allowed = 0
 _snapshot_ready = False
 _bind_callback_registered = False
+_flush_callback_registered = False
+
+
+def _is_loading():
+    # Zone spin-up sirasinda host create'leri client'ta uygulamak, local
+    # load_items'in ayni ID'leri ikinci kez yaratip collision'a girmesine
+    # (ve yarim init'li objelerin clustering'i patlatmasina) yol acar.
+    if not Ctx.get("game_load"):
+        return True
+    try:
+        zone = services.current_zone()
+        return zone is None or bool(getattr(zone, "is_zone_loading", False))
+    except Exception:
+        return True
+
+
+def _flush_pending():
+    for pending_id, pending_data in list(_pending.items()):
+        # Once sil: _apply_message basarisiz olursa yeniden _pending'e ekler.
+        _pending.pop(pending_id, None)
+        try:
+            _apply_message(pending_data)
+        except Exception as exc:
+            log.exception("[OBJECT-SYNC] pending flush failed id={}: {}".format(pending_id, exc))
 
 
 def _transform_data(transform):
@@ -116,7 +140,9 @@ def _send(data, client=None):
 
 
 def _host_add(obj):
-    if not _enabled or _is_client:
+    if not _enabled or _is_client or _is_loading():
+        # Spin-up sirasinda yaratilan objeler client'ta local load ile gelir;
+        # burada broadcast etmek ID collision'a yol acar.
         return
     if getattr(obj, "is_sim", False) or getattr(obj, "is_prop", False):
         return
@@ -222,6 +248,23 @@ def _apply_add(data):
     if existing is not None:
         _synced_ids.add(object_id)
         return _apply_location(existing, data)
+    # Envanter objeleri object_manager'da degildir; kontrol edilmezse
+    # create_object ayni ID'yi ikinci kez yaratmaya kalkar (ID collision).
+    try:
+        inventory_manager = services.inventory_manager()
+        existing_inventory = inventory_manager.get(object_id) if inventory_manager is not None else None
+    except Exception:
+        existing_inventory = None
+    if existing_inventory is not None:
+        _synced_ids.add(object_id)
+        return True
+    try:
+        zone_obj = services.current_zone().find_object(object_id)
+    except Exception:
+        zone_obj = None
+    if zone_obj is not None:
+        _synced_ids.add(object_id)
+        return _apply_location(zone_obj, data)
 
     parent_id = int(data.get("parent_id") or 0)
     if parent_id and services.current_zone().find_object(parent_id) is None:
@@ -289,6 +332,11 @@ def _apply_message(data):
     global _snapshot_ready
     action = data.get("action")
     object_id = int(data.get("object_id", 0) or 0)
+    if action in ("add", "location", "snapshot_done") and _is_loading():
+        # Local zone henuz yukleniyor: objeleri simdi yaratmak load_items
+        # ile ID collision'i + yarim objeleri dogurur. game_load'da flush.
+        _pending[object_id] = data
+        return
     if action == "snapshot_done":
         _pending.clear()
         # Treat the existing client world as host-owned now that the initial
@@ -555,6 +603,7 @@ def _bind_on_game_load():
 def inject_object_sync(network, is_client):
     global _enabled, _is_client, _network, _original_send_auth, _original_send_auth_attr, _snapshot_ready
     global _original_accept_thread, _original_accept_attr, _bind_callback_registered, _local_mutation_allowed
+    global _flush_callback_registered
     if _enabled:
         uninject_object_sync()
     _enabled = True
@@ -565,6 +614,12 @@ def inject_object_sync(network, is_client):
     _synced_ids.clear()
     _authorized_remove_ids.clear()
     _pending.clear()
+    if not _flush_callback_registered:
+        try:
+            Ctx.add_callback("game_load", _flush_pending)
+            _flush_callback_registered = True
+        except Exception as exc:
+            log.warning(f"[OBJECT-SYNC] game_load pending flush kaydi basarisiz: {exc}")
     network.ev.on({"type": _EVENT}, _receive)
     if _is_client:
         _original_send_auth_attr = network.__dict__.get("send_auth")
@@ -592,8 +647,15 @@ def inject_object_sync(network, is_client):
 def uninject_object_sync():
     global _enabled, _network, _original_send_auth, _original_accept_thread
     global _original_accept_attr, _original_send_auth_attr, _bind_callback_registered, _snapshot_ready, _local_mutation_allowed
+    global _flush_callback_registered
     if not _enabled:
         return
+    if _flush_callback_registered:
+        try:
+            Ctx.remove_callback("game_load", _flush_pending)
+        except Exception:
+            pass
+        _flush_callback_registered = False
     network = _network
     if network is not None:
         network.ev.off({"type": _EVENT}, _receive)

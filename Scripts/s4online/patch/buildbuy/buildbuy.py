@@ -71,6 +71,41 @@ _pending = {}
 _last_live_drag_end = {}
 _hooks = []  # (hedef_obje, isim, ham_orijinal)
 _exit_callback_registered = False
+_pending_flush_registered = False
+_recent_create_broadcasts = {}
+
+
+def _already_broadcast_create(object_id):
+    # Ayni obje icin c_api + system.create_object (veya helper + system)
+    # hook'lari arka arkaya iki create gonderebiliyor. Client guard'i olsa
+    # bile ikinci apply, EA create'i manager'a kaydetmediyse ikinci Python
+    # objesi yaratmaya kalkar. Son 5 saniyede gonderilen ID'yi tekrar gonderme.
+    now = time.time()
+    for stale_id in [k for k, v in _recent_create_broadcasts.items() if now - v > 5.0]:
+        del _recent_create_broadcasts[stale_id]
+    if object_id in _recent_create_broadcasts:
+        return True
+    _recent_create_broadcasts[object_id] = now
+    return False
+
+
+def _result_owner_id(result):
+    # Obje yaratildiktan sonra envantere girdiyse sahibi sim/obje ID'si.
+    # Client tarafi storage insert'i bununla yapar.
+    try:
+        inventory = result.get_inventory()
+        if inventory is not None:
+            return _int_id(getattr(inventory, "owner", None))
+    except Exception:
+        pass
+    return 0
+
+
+def _result_loc_type(result, fallback):
+    try:
+        return int(result.item_location)
+    except Exception:
+        return _prim(fallback) if fallback is not None else -1
 
 
 class BuyState(object):
@@ -179,6 +214,47 @@ def _find_object(object_id, zone_id=None):
         return None
 
 
+_inventory_loc_types_cache = None
+
+
+def _inventory_loc_types():
+    global _inventory_loc_types_cache
+    if _inventory_loc_types_cache is None:
+        cache = set()
+        if ItemLocation is not None:
+            for loc_name in ("SIM_INVENTORY", "OBJECT_INVENTORY", "HOUSEHOLD_INVENTORY"):
+                member = getattr(ItemLocation, loc_name, None)
+                if member is not None:
+                    try:
+                        cache.add(int(member))
+                    except Exception:
+                        pass
+        _inventory_loc_types_cache = cache
+    return _inventory_loc_types_cache
+
+
+def _is_loading():
+    # Zone spin-up / travel sirasinda gelen/hosttan giden create'ler local
+    # load_items ile cakisir (inventory ID collision). game_load flag'i
+    # loading screen bitince True, travel baslayinca False olur.
+    if not Ctx.get("game_load"):
+        return True
+    try:
+        zone = services.current_zone()
+        return zone is None or bool(getattr(zone, "is_zone_loading", False))
+    except Exception:
+        return True
+
+
+def _flush_pending():
+    for pending_id, pending_data in list(_pending.items()):
+        try:
+            if _apply_message(pending_data):
+                _pending.pop(pending_id, None)
+        except Exception:
+            pass
+
+
 def _allow_local():
     try:
         _object_sync.begin_local_mutation()
@@ -260,15 +336,16 @@ def _install_hooks():
             if not obj_id:
                 obj_id = _gen_object_id()
                 args, kwargs = _with_param(args, kwargs, 2, "obj_id", obj_id)
-            _send({
-                "action": "create",
-                "zone_id": int(zone_id or 0),
-                "def_id": _int_id(def_id),
-                "obj_id": int(obj_id),
-                "obj_state": _prim(obj_state) if _prim(obj_state) is not None else 0,
-                "loc_type": _prim(loc_type) if _prim(loc_type) is not None else 0,
-                "content_source": _prim(content_source) if _prim(content_source) is not None else 0,
-            })
+            if not _is_loading() and not _already_broadcast_create(int(obj_id)):
+                _send({
+                    "action": "create",
+                    "zone_id": int(zone_id or 0),
+                    "def_id": _int_id(def_id),
+                    "obj_id": int(obj_id),
+                    "obj_state": _prim(obj_state) if _prim(obj_state) is not None else 0,
+                    "loc_type": _prim(loc_type) if _prim(loc_type) is not None else 0,
+                    "content_source": _prim(content_source) if _prim(content_source) is not None else 0,
+                })
             _allow_local()
             try:
                 return original_create(*args, **kwargs)
@@ -512,24 +589,35 @@ def _install_server_hooks(system):
                 loc_type=loc_type,
                 disable_object_commodity_callbacks=disable_object_commodity_callbacks,
                 content_source=content_source, **kwargs)
+        # Spin-up/load sirasindaki create'ler broadcast EDILMEZ: client bunlari
+        # kendi save'inden zaten yukler; broadcast edilen obje client'ta
+        # load_items ile ID collision'a girer. Sim/prop create'leri de oyle.
+        broadcast = not _is_loading()
         if not obj_id:
             obj_id = _gen_object_id()
-        _send({
-            "action": "create",
-            "zone_id": int(services.current_zone_id() or 0),
-            "def_id": _int_id(definition_or_id),
-            "obj_id": int(obj_id),
-            "obj_state": _prim(kwargs) or {},
-            "loc_type": _prim(loc_type) if loc_type is not None else -1,
-            "content_source": _prim(content_source) if _prim(content_source) is not None else 0,
-            "create_kwargs": _prim(kwargs) or {},
-            "disable_object_commodity_callbacks": bool(disable_object_commodity_callbacks),
-        })
         result = original_create_object(
             definition_or_id, obj_id=obj_id, init=init, post_add=post_add,
             loc_type=loc_type,
             disable_object_commodity_callbacks=disable_object_commodity_callbacks,
             content_source=content_source, **kwargs)
+        if (broadcast and result is not None
+                and not getattr(result, "is_sim", False)
+                and not getattr(result, "is_prop", False)
+                and not _already_broadcast_create(int(obj_id))):
+            _send({
+                "action": "create",
+                "zone_id": int(services.current_zone_id() or 0),
+                "def_id": _int_id(definition_or_id),
+                "obj_id": int(obj_id),
+                "obj_state": _prim(kwargs) or {},
+                # post_add (loot _place_object vb.) calistiktan sonraki final yer:
+                # envantere girdiyse loc_type inventory olur, client dogru manager'a yaratir.
+                "loc_type": _result_loc_type(result, loc_type),
+                "owner_id": _result_owner_id(result),
+                "content_source": _prim(content_source) if _prim(content_source) is not None else 0,
+                "create_kwargs": _prim(kwargs) or {},
+                "disable_object_commodity_callbacks": bool(disable_object_commodity_callbacks),
+            })
         if result is not None and hasattr(result, "try_post_bb_fixup"):
             try:
                 result.try_post_bb_fixup(active_household_id=services.active_household_id())
@@ -548,7 +636,11 @@ def _install_server_hooks(system):
         @functools.wraps(original_helper_create)
         def hook_helper_create(self, *args, **kwargs):
             result = original_helper_create(self, *args, **kwargs)
-            if not _applying and _enabled and result is not None:
+            if (not _applying and _enabled and result is not None
+                    and not _is_loading()
+                    and not getattr(result, "is_sim", False)
+                    and not getattr(result, "is_prop", False)
+                    and not _already_broadcast_create(_int_id(getattr(result, "id", 0)))):
                 try:
                     _send({
                         "action": "create_helper",
@@ -556,8 +648,9 @@ def _install_server_hooks(system):
                         "def_id": _int_id(getattr(self, "def_id", 0)),
                         "obj_id": _int_id(getattr(result, "id", 0)),
                         "create_kwargs": _prim(getattr(self, "create_kwargs", {})) or {},
-                        "loc_type": 0,
-                        "content_source": 0,
+                        "loc_type": _int_id(getattr(result, "item_location", 0)),
+                        "owner_id": _result_owner_id(result),
+                        "content_source": _int_id(getattr(result, "content_source", 0)),
                     })
                 except Exception as exc:
                     log.error("[BUILDBUY] helper create send failed: {}".format(exc))
@@ -637,6 +730,12 @@ def _install_floor_feature_hooks():
 
 
 def _install_client_hooks(system):
+    # Client lokal create'leri burada bloklanmaz: game_load sonrasi BB ve
+    # diger sistemler lokal create'e muhtac. Bloklama apply noktalarinda:
+    # _apply_create/_apply_message, game_load degilse pending'e alir
+    # (direkt yok saymaz, load bitince guard ile uygular/eler), game_load
+    # ise gecirir. Boylece spin-up sirasindaki cift yaratma olusmaz.
+
     # --- CLIENT: build_buy.c_api_modify_household_funds ---------------
     # Referans: lokalde uygulanmaz, sadece host uygulanir (call_original_manually).
     if build_buy is not None and hasattr(build_buy, "c_api_modify_household_funds"):
@@ -818,6 +917,12 @@ def _apply_create(data):
     object_id = _int_id(data.get("obj_id"))
     if not object_id:
         return True
+    if _is_loading():
+        # Local load_items henuz calismadi; simdi yaratirsak ayni ID ile
+        # ikinci yaratma denemesinde inventory ID collision olur.
+        # game_load sonrasi _flush_pending tekrar dener.
+        _pending[object_id] = data
+        return False
     if _find_object(object_id) is not None:
         return True
 
@@ -839,15 +944,7 @@ def _apply_create(data):
 
     # Envantere yaratilan objeler: EA create_object bunlari inventory_manager'a
     # kaydetmeli; kayit yoksa referanstaki gibi elle ekle (koyma senkronu).
-    inventory_loc_types = set()
-    if ItemLocation is not None:
-        for loc_name in ("SIM_INVENTORY", "OBJECT_INVENTORY", "HOUSEHOLD_INVENTORY"):
-            member = getattr(ItemLocation, loc_name, None)
-            if member is not None:
-                try:
-                    inventory_loc_types.add(int(member))
-                except Exception:
-                    pass
+    inventory_loc_types = _inventory_loc_types()
     try:
         requested_loc_type = int(data.get("loc_type", loc_type) or 0)
     except Exception:
@@ -891,17 +988,28 @@ def _apply_create(data):
         return True
     if is_inventory_create:
         try:
-            registered = False
-            for manager in (services.inventory_manager(),
-                            getattr(services.current_zone(), "inventory_manager", None)):
-                if manager is not None and manager.get(object_id) is obj:
-                    registered = True
-                    break
-            if not registered:
-                inventory_manager = services.inventory_manager() or \
-                    services.current_zone().inventory_manager
-                inventory_manager.add(obj)
+            inventory_manager = services.inventory_manager() or \
+                getattr(services.current_zone(), "inventory_manager", None)
+            if inventory_manager is not None and inventory_manager.get(object_id) is not obj:
+                object_manager = services.object_manager()
+                if object_manager is not None and object_manager.get(object_id) is obj:
+                    # EA objeyi object_manager'a kaydettiyse ikinci manager'a
+                    # add ETME (ayni obje iki manager'da yasar, save'de ciftlenir);
+                    # dogru tasima move_to_inventory.
+                    object_manager.move_to_inventory(obj, inventory_manager)
+                else:
+                    inventory_manager.add(obj)
                 log.debug("[BUILDBUY] obje inventory_manager'a eklendi id={}".format(object_id))
+            # Manager kaydi yetmez: sahibi varsa storage'a da sok (vanilla
+            # _post_create_object/add_from_load karsiligi); yoksa item UI'da
+            # gorunmez, client sim kendi kopyasini yaratip ciftler.
+            owner_id = _int_id(data.get("owner_id"))
+            if owner_id:
+                owner = _find_object(owner_id)
+                inventory_component = getattr(owner, "inventory_component", None) if owner is not None else None
+                if inventory_component is not None and obj not in inventory_component:
+                    inventory_component.add_from_load(obj)
+                    log.debug("[BUILDBUY] obje sahibinin envanterine eklendi id={} owner={}".format(object_id, owner_id))
         except Exception as exc:
             log.error("[BUILDBUY] inventory kayit basarisiz id={}: {}".format(object_id, exc))
     if not _is_client and hasattr(obj, "set_post_bb_fixup_needed"):
@@ -914,6 +1022,14 @@ def _apply_create(data):
             obj.try_post_bb_fixup(active_household_id=services.active_household_id())
         except Exception:
             pass
+    if not _is_client:
+        # Client kaynakli (BB c_api) create'in host kopyasini yarattik; diger
+        # client'lara broadcast et ki herkes ayni ID'li kopyayi alsin.
+        # Origin client'ta _find_object guard'i ikinci yaratmayi engeller.
+        try:
+            _send(data)
+        except Exception as exc:
+            log.error("[BUILDBUY] create rebroadcast basarisiz id={}: {}".format(object_id, exc))
     log.debug("[BUILDBUY] create uygulandi id={} def={}".format(object_id, def_id))
     return True
 
@@ -1638,12 +1754,19 @@ def _receive(message):
 
 def inject_buildbuy(network, is_client):
     global _enabled, _is_client, _network, _exit_callback_registered, _session_allowance
+    global _pending_flush_registered
     if _enabled:
         uninject_buildbuy()
     _enabled = True
     _is_client = bool(is_client)
     _network = network
     _pending.clear()
+    if not _pending_flush_registered:
+        try:
+            Ctx.add_callback("game_load", _flush_pending)
+            _pending_flush_registered = True
+        except Exception as exc:
+            log.warning("[BUILDBUY] game_load pending flush kaydi basarisiz: {}".format(exc))
 
     network.ev.on({"type": _EVENT}, _receive)
     _install_hooks()
@@ -1661,8 +1784,15 @@ def inject_buildbuy(network, is_client):
 
 def uninject_buildbuy():
     global _enabled, _network, _exit_callback_registered, _session_allowance
+    global _pending_flush_registered
     if not _enabled:
         return
+    if _pending_flush_registered:
+        try:
+            Ctx.remove_callback("game_load", _flush_pending)
+        except Exception:
+            pass
+        _pending_flush_registered = False
     if _session_allowance:
         _session_allowance = False
         _disallow_local()
