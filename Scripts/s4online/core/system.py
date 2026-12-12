@@ -464,8 +464,20 @@ class DistributorNew:
             in_buy = bool(BuyState.is_in_buy_build)
         except Exception:
             in_buy = False
+
+        # Canli modda sadece lokal uretilen map dialogu (MSG_SHOW_MAP_VIEW)
+        # yerelde uygulanir; diger lokal op'lar host authoritative oldugu
+        # icin atilir (mevcut davranis).
+        map_view_type = None
         if not in_buy:
-            return
+            try:
+                from protocolbuffers import Consts_pb2 as _Consts
+                map_view_type = _Consts.MSG_SHOW_MAP_VIEW
+            except Exception:
+                map_view_type = 233
+            ops = [o for o in ops if o.op[2] == map_view_type]
+            if not ops:
+                return
 
         try:
             allowed = {
@@ -492,7 +504,7 @@ class DistributorNew:
         kept = 0
         for op_obj in ops:
             obj_id, operation, _payload_type, manager_id, _name = op_obj.op
-            if allowed and operation.type not in allowed:
+            if in_buy and allowed and operation.type not in allowed:
                 continue
             if (obj_id, manager_id) != last_key:
                 entry = view_update.entries.add()

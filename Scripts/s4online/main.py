@@ -14,6 +14,10 @@ from s4online.core import (
 from s4online.patch import inject, inject_time, uninject, uninject_time
 from s4online.patch.object_sync import inject_object_sync, uninject_object_sync
 from s4online.patch.buildbuy import inject_buildbuy, uninject_buildbuy
+from s4online.patch.dialog_routing import (
+    inject_dialog_routing,
+    uninject_dialog_routing,
+)
 from s4online.patch.stair_portal_guard import (
     inject_stair_portal_guard,
     uninject_stair_portal_guard,
@@ -89,6 +93,7 @@ def inject_all(is_client, b) -> bool:
     inject_object_sync(network_server, is_client)
     # build/buy c_api senkronizasyonu (object_sync'ten sonra: izin sayaci gerekli)
     inject_buildbuy(network_server, is_client)
+    inject_dialog_routing(is_client)
     # commands inject
     inject(network_server, is_client)
     # inject_time(is_client)
@@ -96,6 +101,7 @@ def inject_all(is_client, b) -> bool:
 
 
 def uninject_all():
+    uninject_dialog_routing()
     uninject_buildbuy()
     uninject_stair_portal_guard()
     uninject_object_sync()

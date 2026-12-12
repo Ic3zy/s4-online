@@ -55,6 +55,8 @@ _OWNER_SCOPED_GENERIC_OP_TYPES = frozenset(
         DistributorOps_pb2.Operation.BUSINESS_SUMMARY_DIALOG,
         DistributorOps_pb2.Operation.SIM_SERVER_RESPONSE_FAILED,
         DistributorOps_pb2.Operation.HOVERTIP_CREATED,
+        DistributorOps_pb2.Operation.UI_LIGHT_COLOR_SHOW,
+        DistributorOps_pb2.Operation.TAKE_PHOTO,
     }
 )
 

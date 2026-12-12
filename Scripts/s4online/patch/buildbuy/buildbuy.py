@@ -469,6 +469,29 @@ def _install_hooks():
 
             _hook(_GameClient, "end_live_drag", hook_end_live_drag)
 
+    # --- CLIENT: areaserver.c_api_notify_business_rules_state_change --
+    if _is_client:
+        try:
+            import areaserver as _areaserver
+
+            if hasattr(_areaserver, "c_api_notify_business_rules_state_change"):
+                _orig_rules = _areaserver.c_api_notify_business_rules_state_change
+
+                @functools.wraps(_orig_rules)
+                def hook_rules_change(zone_id, rule_list, *args, **kwargs):
+                    if not _applying and _enabled:
+                        _send({
+                            "action": "business_rules_change",
+                            "zone_id": int(zone_id or 0),
+                            "rule_list": _prim(rule_list),
+                        })
+                    return _orig_rules(zone_id, rule_list, *args, **kwargs)
+
+                _hook(_areaserver, "c_api_notify_business_rules_state_change",
+                      hook_rules_change)
+        except Exception as exc:
+            log.warning("[BUILDBUY] business rules hook atlandi: {}".format(exc))
+
     if not _is_client:
         _install_server_hooks(system)
     else:
@@ -1505,6 +1528,21 @@ _CLIENT_RECEIVABLE = frozenset(("create", "create_helper", "destroy", "location_
 
 def _apply_message(data, account_name=None):
     action = data.get("action")
+    if action == "business_rules_change":
+        try:
+            from business.business_rule_enums import BusinessRuleState
+
+            manager = services.business_service().get_business_manager_for_zone(
+                _int_id(data.get("zone_id")))
+            if manager is not None and getattr(manager, "has_rules", False):
+                manager.reset_rules(default_state=BusinessRuleState.DISABLED)
+                for rule in data.get("rule_list") or []:
+                    manager.set_rule_state(
+                        int(rule[0]), int(rule[1]),
+                        override_rule_cooldown_time=0)
+        except Exception:
+            log.exception("[BUILDBUY] business rules apply patladi")
+        return True
     if action == "set_flags":
         obj = _find_object(_int_id(data.get("obj_id")), data.get("zone_id"))
         if obj is not None:
