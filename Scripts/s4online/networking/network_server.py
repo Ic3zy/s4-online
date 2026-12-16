@@ -93,6 +93,7 @@ class NetworkServer:
 
     # ----- CLIENT -----
     def create_client_socket(self, re_connect=False):
+        log.info(f"client socket aciliyor {self.host}:{self.port} re_connect={re_connect}")
         peer, engine = s4cpoxide.start_client(f"{self.host}:{self.port}")
 
         self.peer = peer
@@ -103,7 +104,9 @@ class NetworkServer:
 
     # ----- SERVER -----
     def create_server_socket(self):
+        log.info(f"server socket aciliyor {self.host}:{self.port}")
         self.engine = s4cpoxide.start_server(f"{self.host}:{self.port}")
+        log.info(f"server socket acildi engine={id(self.engine)}")
 
     # network client get
     def get_n_client_by_name(self, name):

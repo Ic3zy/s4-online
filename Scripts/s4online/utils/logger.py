@@ -1,5 +1,6 @@
 from .database.main import config as Config
 import os
+import time
 
 
 class Logger:
@@ -12,8 +13,9 @@ class Logger:
         if self.is_debug:
             # print(f"- [{self.log_name}] : {message}")
             file_path = os.path.join(self.logger_directory, f"{log_type}.log")
+            stamp = time.strftime("%H:%M:%S")
             with open(file_path, "a") as f:
-                f.write(f"- [{self.log_name}] : {message}\n")
+                f.write(f"[{stamp}] - [{self.log_name}] : {message}\n")
 
     def log(self, message):
         self.write_log(message)

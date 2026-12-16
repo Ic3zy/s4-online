@@ -2,6 +2,7 @@
 
 import copy
 import functools
+import time
 
 import objects.system
 import routing
@@ -36,6 +37,11 @@ _applying = 0
 # _client_add/_client_remove bloklamaz (buildbuy modulu kullanir).
 _local_mutation_allowed = 0
 _snapshot_ready = False
+# Snapshot cift tetiklemeyi (accept wrapper + snapshot_request) engeller;
+# snapshot'i chunk'lar halinde basmak main thread'i dondurmaz.
+_snapshot_last_sent = {}
+_SNAPSHOT_CHUNK = 50
+_SNAPSHOT_DEDUPE_WINDOW = 30.0
 _bind_callback_registered = False
 _flush_callback_registered = False
 
@@ -181,7 +187,11 @@ def _host_location(obj):
 def _client_location(obj):
     # BB oturumunda buildbuy location_ex ayni hareketi zaten tasir;
     # ikisi birden host'ta cift apply + cift rebroadcast yapiyor.
+    # Spin-up sirasinda lokal yuklenen objelerin location'lari host'a
+    # gonderilmez: kuyruksuz dogrudan peer.send paket yagmuru yaratiyor.
     if not _enabled or not _is_client or _applying or _local_mutation_allowed:
+        return
+    if _is_loading():
         return
     if getattr(obj, "is_sim", False) or getattr(obj, "is_prop", False):
         return
@@ -197,7 +207,7 @@ def _send_client_location(data):
     if _network is None or not _is_client:
         return
     _network.send_message_all_clients({"pattern": {"type": _EVENT}, "data": [data]})
-    log.info("[OBJECT-SYNC] client location queued id={} parent={}".format(data["object_id"], data.get("parent_id", 0)))
+    log.debug("[OBJECT-SYNC] client location queued id={} parent={}".format(data["object_id"], data.get("parent_id", 0)))
 
 
 def _apply_host_client_location(data):
@@ -382,11 +392,35 @@ def _send_snapshot(message):
     if target is None:
         log.warning(f"[OBJECT-SYNC] snapshot requester not connected: {requester}")
         return
-    queued = 0
-    for obj in tuple(services.object_manager().get_all()):
+
+    object_ids = message.get("_ids")
+    queued = int(message.get("_queued", 0) or 0)
+    if object_ids is None:
+        # Accept wrapper + client snapshot_request ayni baglantida iki kez
+        # tetikliyor; pencere icindeki ikinci snapshot'i atla (517 obje x2
+        # agi kilitliyordu).
+        now = time.time()
+        if now - _snapshot_last_sent.get(requester, 0.0) < _SNAPSHOT_DEDUPE_WINDOW:
+            log.info(f"[OBJECT-SYNC] duplicate snapshot skipped account={requester}")
+            return
+        _snapshot_last_sent[requester] = now
+        object_ids = [
+            int(obj.id)
+            for obj in tuple(services.object_manager().get_all())
+            if not getattr(obj, "is_sim", False) and not getattr(obj, "is_prop", False)
+        ]
+        log.info(
+            f"[OBJECT-SYNC] snapshot basladi account={requester} objects={len(object_ids)}"
+        )
+
+    # Snapshot'i tek seferde serilestirip basmak main thread'i donduruyor;
+    # 50'ser obje halinde, dispatcher ile araya nefes vererek ilerle.
+    chunk, rest = object_ids[:_SNAPSHOT_CHUNK], object_ids[_SNAPSHOT_CHUNK:]
+    for object_id in chunk:
+        obj = services.object_manager().get(object_id)
+        if obj is None:
+            continue
         try:
-            if getattr(obj, "is_sim", False) or getattr(obj, "is_prop", False):
-                continue
             data = {
                 "action": "add",
                 "object_id": int(obj.id),
@@ -400,7 +434,18 @@ def _send_snapshot(message):
             _send(data, client=target)
             queued += 1
         except Exception as exc:
-            log.exception(f"[OBJECT-SYNC] snapshot failed id={getattr(obj, 'id', None)}: {exc}")
+            log.exception(f"[OBJECT-SYNC] snapshot failed id={object_id}: {exc}")
+
+    if rest:
+        try:
+            dispatcher.enqueue(
+                _send_snapshot,
+                ({"account_name": requester, "_ids": rest, "_queued": queued},),
+            )
+        except Exception as exc:
+            log.error(f"[OBJECT-SYNC] snapshot chunk dispatch failed: {exc}")
+        return
+
     _send({"action": "snapshot_done"}, client=target)
     log.info(f"[OBJECT-SYNC] snapshot queued account={requester} objects={queued}")
 
@@ -614,6 +659,7 @@ def inject_object_sync(network, is_client):
     _synced_ids.clear()
     _authorized_remove_ids.clear()
     _pending.clear()
+    _snapshot_last_sent.clear()
     if not _flush_callback_registered:
         try:
             Ctx.add_callback("game_load", _flush_pending)

@@ -103,6 +103,12 @@ def inject(enet_Server, is_client):
         for command_name, command in COMMAND_LIST.items():
             if command_name in HOST_BLOCK or command_name in HOST_REPLACEMENT_LIST:
                 continue
+            if not callable(command):
+                # Pakete kapalı komutlar (örn. EP15 yokken multi_unit.*)
+                # None import ediliyor; unregister etmeden atla ki
+                # orijinal kayit bozulmasin.
+                log.warning(f"host inject skip, komut yok: {command_name}")
+                continue
             try:
                 unregister(command_name)
                 wrapped_command = hcp_hook(command)
@@ -115,6 +121,8 @@ def inject(enet_Server, is_client):
 
 def uninject():
     for command_name, command in COMMAND_LIST.items():
+        if not callable(command):
+            continue
         try:
             unregister(command_name)
             Command(command_name, command_type=CommandType.Live)(command)

@@ -355,12 +355,11 @@ class DistributorNew:
         self.journal.add(obj, op, client_id=client_id or "all")
 
     def add_op_with_no_owner(self, op):
-        is_inventory_op = (
-            isinstance(op, GenericProtocolBufferOp)
-            and op.type_constant in (
-                protocolbuffers.DistributorOps_pb2.Operation.OPEN_INVENTORY,
-                protocolbuffers.DistributorOps_pb2.Operation.OPEN_INVENTORY_WITH_FILTERS,
-            )
+        is_inventory_op = isinstance(
+            op, GenericProtocolBufferOp
+        ) and op.type_constant in (
+            protocolbuffers.DistributorOps_pb2.Operation.OPEN_INVENTORY,
+            protocolbuffers.DistributorOps_pb2.Operation.OPEN_INVENTORY_WITH_FILTERS,
         )
         if isinstance(op, ShowSocialMediaPanel):
             try:
@@ -461,6 +460,7 @@ class DistributorNew:
 
         try:
             from s4online.patch.buildbuy import BuyState
+
             in_buy = bool(BuyState.is_in_buy_build)
         except Exception:
             in_buy = False
@@ -472,6 +472,7 @@ class DistributorNew:
         if not in_buy:
             try:
                 from protocolbuffers import Consts_pb2 as _Consts
+
                 map_view_type = _Consts.MSG_SHOW_MAP_VIEW
             except Exception:
                 map_view_type = 233
@@ -492,7 +493,8 @@ class DistributorNew:
                 protocolbuffers.DistributorOps_pb2.Operation.LIVE_DRAG_START,
                 protocolbuffers.DistributorOps_pb2.Operation.LIVE_DRAG_END,
                 protocolbuffers.DistributorOps_pb2.Operation.LIVE_DRAG_CANCEL,
-                194, 404,
+                194,
+                404,
             }
         except Exception:
             allowed = set()
@@ -522,21 +524,29 @@ class DistributorNew:
         serialized = view_update.SerializeToString().decode("latin1")
         try:
             if omega_ref is not None and hasattr(omega_ref, "add_msg"):
-                omega_ref.add_msg({
-                    "data": [{
-                        "client_id": client_id,
-                        "msg_id": MSG_OBJECTS_VIEW_UPDATE,
-                        "msg": serialized,
-                    }],
-                    "pattern": {},
-                })
+                omega_ref.add_msg(
+                    {
+                        "data": [
+                            {
+                                "client_id": client_id,
+                                "msg_id": MSG_OBJECTS_VIEW_UPDATE,
+                                "msg": serialized,
+                            }
+                        ],
+                        "pattern": {},
+                    }
+                )
             else:
                 import _omega
-                _omega.send(client_id, MSG_OBJECTS_VIEW_UPDATE,
-                            view_update.SerializeToString())
-            log.debug("local journal flush (BB) ops={} client_id={}".format(kept, client_id))
+
+                _omega.send(
+                    client_id, MSG_OBJECTS_VIEW_UPDATE, view_update.SerializeToString()
+                )
+            log.debug(
+                "local journal flush (BB) ops={} client_id={}".format(kept, client_id)
+            )
         except Exception:
-            log.exception("local journal flush patladi")
+            log.error("local journal flush patladi")
 
     def process_events(self):
         try:

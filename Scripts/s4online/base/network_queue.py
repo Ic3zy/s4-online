@@ -44,8 +44,25 @@ class TransactionQueue:
 
             last = self._items[-1]
 
-            if self.is_valid_item(last) and self.type_check(item, last):
+            # Birlesimi sinirla: 517 objelik snapshot tek dev frame'e
+            # donusup agi/tick thread'i kilitliyordu. Cap'i asan kisim
+            # yeni item olarak kuyruga girer, frame'ler bolunur.
+            if (
+                self.is_valid_item(last)
+                and self.type_check(item, last)
+                and len(last["data"]) < 50
+            ):
                 last["data"].extend(item["data"])
+                while len(last["data"]) > 50:
+                    overflow = last["data"][50:]
+                    del last["data"][50:]
+                    for start in range(0, len(overflow), 50):
+                        self._items.append(
+                            {
+                                "pattern": dict(last["pattern"]),
+                                "data": overflow[start : start + 50],
+                            }
+                        )
             else:
                 self._items.append(item)
         item["pattern"]["time_p_e"] = time.time()

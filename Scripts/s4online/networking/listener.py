@@ -19,6 +19,7 @@ class Listener:
         self.running = True
         self.thread = Thread(target=self.listen_loop, daemon=True)
         self.thread.start()
+        log.info(f"listener basladi engine={id(server.engine)} is_client={server.is_client}")
 
     def on_tick(self):
         self.listen_loop()
@@ -57,6 +58,18 @@ class Listener:
                         continue
 
                     ev.emit(pattern.get("type"), obj, log.debug)
+
+                elif data["type"] == "error":
+                    # Rust producer hatalari (bind/connect/read/payload):
+                    # eskiden sessizce yutuluyordu, kopma sebebi buraya dussun.
+                    log.error(
+                        f"Rust event error peer_id={data.get('peer_id')} msg={data.get('msg')}",
+                        no_traceback=True,
+                    )
+                elif data["type"] == "disconnected":
+                    log.warning(f"Rust peer disconnected peer_id={data.get('peer_id')}")
+                elif data["type"] == "connected":
+                    log.info(f"Rust peer connected peer_id={data.get('peer_id')}")
 
                 # elif data["type"] == "connected":
                 #     self.server.accept_thread(data.peer, self.lock, reconnect=False)

@@ -58,10 +58,7 @@ class Omega_client:
 
     def omega_emitter(self):
         try:
-            t1 = time.time()
             client = get_first_client()
-            t2 = time.time()
-            log.time(f"get_first_client: {t2 - t1}")
 
             if client is None:
                 # wait for client

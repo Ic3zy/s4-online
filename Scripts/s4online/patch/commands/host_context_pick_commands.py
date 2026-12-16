@@ -13,6 +13,11 @@ deactive_logs = {"has_choices"}
 
 def hcp_hook(org):
     """Wrap a host command with its caller's pick context."""
+    if org is None or not callable(org):
+        # Pakete kapali komutlar None import ediliyor; inspect.signature(None)
+        # TypeError firlatiyor. Guvenli no-op dondur.
+        return lambda *args, **kwargs: None
+
     original_signature = inspect.signature(org)
     if Config.is_hcp_debug:
 

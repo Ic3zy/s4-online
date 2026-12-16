@@ -39,6 +39,11 @@ class Network_client:
                 payload = rapid.dumps(msg, default=str).encode("latin1")
                 peer.send(payload)
                 self._queue.confirm_success()
+                if len(payload) > 262144:
+                    log.warning(
+                        f"buyuk frame gonderildi account={self.account_name} "
+                        f"bytes={len(payload)} queue_kalan={len(self._queue)}"
+                    )
 
             except RuntimeError as e:
                 log.error(f"Peer bağlanamadı, hata: {e}")
